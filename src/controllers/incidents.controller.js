@@ -1,55 +1,59 @@
-const pool = require('../config/db');
+const Incident = require('../models/Incident');
+const IncidentType = require('../models/IncidentType');
+const User = require('../models/User');
+const { isValidCoordinates } = require('../utils/geo');
 
 const incidentsController = {
   // POST /api/incidents - Crear nuevo reporte
   createIncident: async (req, res) => {
     try {
-      const { title, type, lat, lng, photo_url, description } = req.body;
+      const { userId, typeId, title, description, latitude, longitude, priority, photoFilename } = req.body;
 
       // Validaciones básicas
-      if (!title || !type || lat === undefined || lng === undefined || !photo_url) {
+      if (!userId || !typeId || !title || latitude === undefined || longitude === undefined) {
         return res.status(400).json({
           status: 'error',
-          message: 'Faltan campos requeridos: title, type, lat, lng, photo_url',
+          message: 'Faltan campos requeridos: userId, typeId, title, latitude, longitude',
         });
       }
 
-      // Validar que lat y lng sean números en rangos válidos
-      const latitude = parseFloat(lat);
-      const longitude = parseFloat(lng);
-
-      if (isNaN(latitude) || isNaN(longitude)) {
+      // Validar coordenadas
+      if (!isValidCoordinates(latitude, longitude)) {
         return res.status(400).json({
           status: 'error',
-          message: 'lat y lng deben ser números válidos',
+          message: 'Coordenadas inválidas',
         });
       }
 
-      if (latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) {
-        return res.status(400).json({
+      // Verificar que el usuario existe
+      const user = await User.findById(userId);
+      if (!user) {
+        return res.status(404).json({
           status: 'error',
-          message: 'Coordenadas fuera de rango: lat [-90, 90], lng [-180, 180]',
+          message: 'Usuario no encontrado',
         });
       }
 
-      // Insertar en DB usando ST_SetSRID para crear punto geoespacial
-      // ST_MakePoint recibe (longitude, latitude) - IMPORTANTE: lng ANTES que lat
-      const query = `
-        INSERT INTO incidents (title, type, lat, lng, photo_url, description, location)
-        VALUES ($1, $2, $3, $4, $5, $6, ST_SetSRID(ST_MakePoint($4, $3), 4326)::geography)
-        RETURNING id, title, type, lat, lng, photo_url, status, priority, created_at;
-      `;
+      // Verificar que el tipo existe
+      const type = await IncidentType.findById(typeId);
+      if (!type) {
+        return res.status(404).json({
+          status: 'error',
+          message: 'Tipo de incidente no encontrado',
+        });
+      }
 
-      const result = await pool.query(query, [
+      // Crear incidente
+      const incident = await Incident.create({
+        userId,
+        typeId,
         title,
-        type,
+        description: description || null,
         latitude,
         longitude,
-        photo_url,
-        description || null,
-      ]);
-
-      const incident = result.rows[0];
+        priority: priority || 'medium',
+        photoFilename: photoFilename || null,
+      });
 
       res.status(201).json({
         status: 'success',
@@ -66,74 +70,75 @@ const incidentsController = {
     }
   },
 
-  // GET /api/incidents - Obtener incidentes por zona (radio)
-  getIncidentsByRadius: async (req, res) => {
+  // GET /api/incidents - Obtener incidentes (con filtros y búsqueda por radio)
+  getIncidents: async (req, res) => {
     try {
-      const { lat, lng, radius } = req.query;
+      const { lat, lng, radius, status, priority, typeId, userId, assignedAgentId, limit = 50, offset = 0 } = req.query;
 
-      // Validaciones
-      if (lat === undefined || lng === undefined || radius === undefined) {
-        return res.status(400).json({
-          status: 'error',
-          message: 'Faltan parámetros query: lat, lng, radius (en metros)',
+      // Si hay búsqueda por radio
+      if (lat !== undefined && lng !== undefined && radius !== undefined) {
+        const centerLat = parseFloat(lat);
+        const centerLng = parseFloat(lng);
+        const radiusMeters = parseFloat(radius);
+
+        if (isNaN(centerLat) || isNaN(centerLng) || isNaN(radiusMeters)) {
+          return res.status(400).json({
+            status: 'error',
+            message: 'Los parámetros lat, lng, radius deben ser números válidos',
+          });
+        }
+
+        if (!isValidCoordinates(centerLat, centerLng)) {
+          return res.status(400).json({
+            status: 'error',
+            message: 'Coordenadas de búsqueda inválidas',
+          });
+        }
+
+        if (radiusMeters <= 0) {
+          return res.status(400).json({
+            status: 'error',
+            message: 'El radio debe ser mayor a 0 metros',
+          });
+        }
+
+        // Búsqueda por radio (sin PostGIS, usa Haversine)
+        const incidents = await Incident.findByRadius(
+          centerLat,
+          centerLng,
+          radiusMeters,
+          { status, priority, typeId, userId, assignedAgentId }
+        );
+
+        return res.json({
+          status: 'success',
+          data: incidents,
+          count: incidents.length,
+          search: {
+            center: { lat: centerLat, lng: centerLng },
+            radius_m: radiusMeters,
+          },
         });
       }
 
-      const latitude = parseFloat(lat);
-      const longitude = parseFloat(lng);
-      const radiusMeters = parseFloat(radius);
-
-      if (isNaN(latitude) || isNaN(longitude) || isNaN(radiusMeters)) {
-        return res.status(400).json({
-          status: 'error',
-          message: 'Los parámetros deben ser números válidos',
-        });
-      }
-
-      if (radiusMeters <= 0) {
-        return res.status(400).json({
-          status: 'error',
-          message: 'El radio debe ser mayor a 0 metros',
-        });
-      }
-
-      // Consulta geoespacial: ST_DWithin para filtrar por radio en metros
-      // ST_DWithin compara dos geografías y devuelve true si están a distancia <= radius
-      const query = `
-        SELECT 
-          id, 
-          title, 
-          type, 
-          lat, 
-          lng, 
-          photo_url, 
-          description,
-          status,
-          priority,
-          created_at,
-          ST_Distance(location, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography) AS distance_m
-        FROM incidents
-        WHERE ST_DWithin(
-          location,
-          ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography,
-          $3
-        )
-        ORDER BY distance_m ASC, created_at DESC;
-      `;
-
-      const result = await pool.query(query, [longitude, latitude, radiusMeters]);
+      // Búsqueda normal (sin radio)
+      const incidents = await Incident.findAll({
+        status,
+        priority,
+        typeId,
+        userId,
+        assignedAgentId,
+        limit: parseInt(limit),
+        offset: parseInt(offset),
+      });
 
       res.json({
         status: 'success',
-        data: result.rows,
-        count: result.rows.length,
-        search: {
-          center: { lat: latitude, lng: longitude },
-          radius_m: radiusMeters,
-        },
+        data: incidents,
+        count: incidents.length,
       });
     } catch (error) {
-      console.error('Error en getIncidentsByRadius:', error);
+      console.error('Error en getIncidents:', error);
       res.status(500).json({
         status: 'error',
         message: 'Error al obtener incidentes',
@@ -154,15 +159,9 @@ const incidentsController = {
         });
       }
 
-      const query = `
-        SELECT id, title, type, lat, lng, photo_url, description, status, priority, created_at
-        FROM incidents
-        WHERE id = $1;
-      `;
+      const incident = await Incident.findById(id);
 
-      const result = await pool.query(query, [id]);
-
-      if (result.rows.length === 0) {
+      if (!incident) {
         return res.status(404).json({
           status: 'error',
           message: 'Incidente no encontrado',
@@ -171,7 +170,7 @@ const incidentsController = {
 
       res.json({
         status: 'success',
-        data: result.rows[0],
+        data: incident,
       });
     } catch (error) {
       console.error('Error en getIncidentById:', error);
@@ -183,11 +182,19 @@ const incidentsController = {
     }
   },
 
-  // PUT /api/incidents/:id - Actualizar estado/prioridad
+  // PUT /api/incidents/:id - Actualizar incidente
   updateIncident: async (req, res) => {
     try {
       const { id } = req.params;
-      const { status, priority } = req.body;
+      const { 
+        status, 
+        priority, 
+        assignedAgentId, 
+        solvedById,
+        resolutionNotes,
+        reviewedBy, 
+        description 
+      } = req.body;
 
       if (!id || isNaN(id)) {
         return res.status(400).json({
@@ -196,68 +203,48 @@ const incidentsController = {
         });
       }
 
-      // Valores permitidos
-      const validStatuses = ['new', 'in_progress', 'resolved', 'archived'];
-      const validPriorities = ['low', 'medium', 'high', 'critical'];
+      // Validar enums
+      const validStatuses = ['pending', 'reviewed', 'in_progress', 'resolved'];
+      const validPriorities = ['low', 'medium', 'high'];
 
-      // Construir query dinámicamente según qué campos se envíen
-      let updates = [];
-      let values = [];
-      let paramCount = 1;
-
-      if (status !== undefined) {
-        if (!validStatuses.includes(status)) {
-          return res.status(400).json({
-            status: 'error',
-            message: `Status inválido. Valores permitidos: ${validStatuses.join(', ')}`,
-          });
-        }
-        updates.push(`status = $${paramCount}`);
-        values.push(status);
-        paramCount++;
-      }
-
-      if (priority !== undefined) {
-        if (!validPriorities.includes(priority)) {
-          return res.status(400).json({
-            status: 'error',
-            message: `Priority inválida. Valores permitidos: ${validPriorities.join(', ')}`,
-          });
-        }
-        updates.push(`priority = $${paramCount}`);
-        values.push(priority);
-        paramCount++;
-      }
-
-      if (updates.length === 0) {
+      if (status && !validStatuses.includes(status)) {
         return res.status(400).json({
           status: 'error',
-          message: 'No hay campos para actualizar',
+          message: `Status inválido. Valores permitidos: ${validStatuses.join(', ')}`,
         });
       }
 
-      values.push(id);
+      if (priority && !validPriorities.includes(priority)) {
+        return res.status(400).json({
+          status: 'error',
+          message: `Priority inválida. Valores permitidos: ${validPriorities.join(', ')}`,
+        });
+      }
 
-      const query = `
-        UPDATE incidents
-        SET ${updates.join(', ')}, updated_at = NOW()
-        WHERE id = $${paramCount}
-        RETURNING id, title, type, lat, lng, photo_url, status, priority, updated_at;
-      `;
-
-      const result = await pool.query(query, values);
-
-      if (result.rows.length === 0) {
+      // Verificar que el incidente existe
+      const incident = await Incident.findById(id);
+      if (!incident) {
         return res.status(404).json({
           status: 'error',
           message: 'Incidente no encontrado',
         });
       }
 
+      // Actualizar
+      const updated = await Incident.update(id, {
+        status,
+        priority,
+        assignedAgentId,
+        solvedById,
+        resolutionNotes,
+        reviewedBy,
+        description,
+      });
+
       res.json({
         status: 'success',
         message: 'Incidente actualizado',
-        data: result.rows[0],
+        data: updated,
       });
     } catch (error) {
       console.error('Error en updateIncident:', error);
@@ -269,7 +256,7 @@ const incidentsController = {
     }
   },
 
-  // DELETE /api/incidents/:id - Borrar reporte
+  // DELETE /api/incidents/:id - Eliminar incidente
   deleteIncident: async (req, res) => {
     try {
       const { id } = req.params;
@@ -281,15 +268,9 @@ const incidentsController = {
         });
       }
 
-      const query = `
-        DELETE FROM incidents
-        WHERE id = $1
-        RETURNING id;
-      `;
+      const result = await Incident.delete(id);
 
-      const result = await pool.query(query, [id]);
-
-      if (result.rows.length === 0) {
+      if (!result) {
         return res.status(404).json({
           status: 'error',
           message: 'Incidente no encontrado',
@@ -299,13 +280,165 @@ const incidentsController = {
       res.json({
         status: 'success',
         message: 'Incidente eliminado correctamente',
-        data: { id: result.rows[0].id },
+        data: { id: result.id },
       });
     } catch (error) {
       console.error('Error en deleteIncident:', error);
       res.status(500).json({
         status: 'error',
         message: 'Error al eliminar incidente',
+        error: error.message,
+      });
+    }
+  },
+
+  // GET /api/incidents/stats/by-type - Estadísticas por tipo
+  getStatsByType: async (req, res) => {
+    try {
+      const stats = await Incident.getStatsByType();
+
+      res.json({
+        status: 'success',
+        data: stats,
+      });
+    } catch (error) {
+      console.error('Error en getStatsByType:', error);
+      res.status(500).json({
+        status: 'error',
+        message: 'Error al obtener estadísticas',
+        error: error.message,
+      });
+    }
+  },
+
+  // GET /api/incidents/hotspots/zones - Zonas de calor
+  getHotZones: async (req, res) => {
+    try {
+      const { limit = 10 } = req.query;
+      const hotZones = await Incident.getHotZones(parseInt(limit));
+
+      res.json({
+        status: 'success',
+        data: hotZones,
+        message: 'Zonas con mayor concentración de incidentes sin resolver',
+      });
+    } catch (error) {
+      console.error('Error en getHotZones:', error);
+      res.status(500).json({
+        status: 'error',
+        message: 'Error al obtener zonas de calor',
+        error: error.message,
+      });
+    }
+  },
+
+  // POST /api/incidents/:id/assign - Asignar a agente
+  assignIncident: async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { agentId } = req.body;
+
+      if (!id || isNaN(id)) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'ID inválido',
+        });
+      }
+
+      if (!agentId) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'agentId es requerido',
+        });
+      }
+
+      // Verificar que el incidente existe
+      const incident = await Incident.findById(id);
+      if (!incident) {
+        return res.status(404).json({
+          status: 'error',
+          message: 'Incidente no encontrado',
+        });
+      }
+
+      // Verificar que el agente existe
+      const agent = await User.findById(agentId);
+      if (!agent) {
+        return res.status(404).json({
+          status: 'error',
+          message: 'Agente no encontrado',
+        });
+      }
+
+      // Asignar
+      const result = await Incident.assignToAgent(id, agentId);
+
+      res.json({
+        status: 'success',
+        message: 'Incidente asignado correctamente',
+        data: result,
+      });
+    } catch (error) {
+      console.error('Error en assignIncident:', error);
+      res.status(500).json({
+        status: 'error',
+        message: 'Error al asignar incidente',
+        error: error.message,
+      });
+    }
+  },
+
+  // POST /api/incidents/:id/resolve - Resolver incidente
+  resolveIncident: async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { solvedById, resolutionNotes } = req.body;
+
+      if (!id || isNaN(id)) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'ID inválido',
+        });
+      }
+
+      if (!solvedById) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'solvedById es requerido',
+        });
+      }
+
+      // Verificar que el incidente existe
+      const incident = await Incident.findById(id);
+      if (!incident) {
+        return res.status(404).json({
+          status: 'error',
+          message: 'Incidente no encontrado',
+        });
+      }
+
+      // Verificar que quien resuelve existe
+      const resolver = await User.findById(solvedById);
+      if (!resolver) {
+        return res.status(404).json({
+          status: 'error',
+          message: 'Usuario que resuelve no encontrado',
+        });
+      }
+
+      // Resolver
+      const result = await Incident.resolve(id, solvedById, resolutionNotes || null);
+
+      res.json({
+        status: 'success',
+        message: 'Incidente resuelto correctamente',
+        data: result,
+      });
+    } catch (error) {
+      console.error('Error en resolveIncident:', error);
+      res.status(500).json({
+        status: 'error',
+        message: 'Error al resolver incidente',
         error: error.message,
       });
     }
